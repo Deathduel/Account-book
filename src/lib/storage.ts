@@ -116,34 +116,113 @@ function packBudgetJson(budget: BudgetSettings): Record<string, unknown> {
   };
 }
 
-async function readLocalStore(): Promise<LocalStoreFile> {
+const BACKUP_FILE = DATA_FILE + '.bak';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseLocalStore(raw: string): LocalStoreFile {
+  const parsed = JSON.parse(raw);
+  if (!isRecord(parsed) || !Array.isArray(parsed.transactions)) throw new Error();
+  const ids = new Set<number>();
+  let nextId = 1;
+  for (const tx of parsed.transactions) {
+    if (!tx || !Number.isSafeInteger(tx.id) || tx.id <= 0 || ids.has(tx.id) ||
+        !['income', 'expense'].includes(tx.type) || !Number.isSafeInteger(tx.amountCents) ||
+        tx.amountCents <= 0 || typeof tx.categoryId !== 'string' ||
+        typeof tx.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tx.date) ||
+        typeof tx.note !== 'string') throw new Error();
+    ids.add(tx.id);
+    nextId = Math.max(nextId, tx.id + 1);
+  }
+  const b = parsed.budget;
+  if (b !== undefined && (!isRecord(b) || !Number.isSafeInteger(b.monthlyCents) ||
+      !isRecord(b.categories) ||
+      (b.monthlyOverrides !== undefined && !isRecord(b.monthlyOverrides)) ||
+      (b.recurringTemplates !== undefined && !Array.isArray(b.recurringTemplates)))) {
+    throw new Error();
+  }
+  const budget = b
+    ? unpackBudgetRow(b.monthlyCents, b.categories, b.monthlyOverrides, b.recurringTemplates)
+    : { ...DEFAULT_BUDGET };
+  if (b) {
+    const categories = b.categories as Record<string, unknown>;
+    const overrides = b.monthlyOverrides ?? categories.__monthlyOverrides ?? {};
+    const templates = b.recurringTemplates ?? categories.__recurringTemplates ?? [];
+    if (!Array.isArray(templates) || budget.recurringTemplates.length !== templates.length ||
+        !isRecord(overrides) || Object.keys(overrides).length !== Object.keys(budget.monthlyOverrides).length ||
+        Object.keys(categories).filter(key => !key.startsWith('__')).length !== Object.keys(budget.categories).length ||
+        Number(b.monthlyCents) < 0) throw new Error();
+  }
+  return {
+    nextId: Math.max(Number.isSafeInteger(parsed.nextId) ? Number(parsed.nextId) : 1, nextId),
+    transactions: parsed.transactions,
+    budget,
+  };
+}
+
+async function readLocalStore(): Promise<{ store: LocalStoreFile; raw?: string }> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(DATA_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<LocalStoreFile>;
-    const txs = Array.isArray(parsed.transactions) ? parsed.transactions : [];
-    const maxId = txs.reduce((m, t) => Math.max(m, t.id || 0), 0);
-    const b = parsed.budget;
-    return {
-      nextId: Math.max(parsed.nextId || 1, maxId + 1),
-      transactions: txs,
-      budget: b
-        ? unpackBudgetRow(b.monthlyCents, b.categories, b.monthlyOverrides, b.recurringTemplates)
-        : { ...DEFAULT_BUDGET },
-    };
+    raw = await fs.readFile(DATA_FILE, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('无法读取本地账本，请检查文件权限');
+    }
+    try {
+      await fs.access(BACKUP_FILE);
+    } catch (backupErr) {
+      if ((backupErr as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { store: { nextId: 1, transactions: [], budget: { ...DEFAULT_BUDGET } } };
+      }
+      throw new Error('无法检查本地账本备份');
+    }
+    throw new Error('本地账本缺失，请先检查 ledger.json.bak');
+  }
+  try {
+    return { store: parseLocalStore(raw), raw };
   } catch {
-    return {
-      nextId: 1,
-      transactions: [],
-      budget: { ...DEFAULT_BUDGET },
-    };
+    throw new Error('本地账本格式异常，已停止写入，请检查 ledger.json 和备份');
   }
 }
 
-async function writeLocalStore(data: LocalStoreFile): Promise<void> {
+async function replaceFile(file: string, contents: string) {
+  const tmp = file + '.tmp';
+  await fs.writeFile(tmp, contents, { encoding: 'utf8', flush: true });
+  await fs.rename(tmp, file);
+}
+
+// Serialize the entire read-modify-write cycle, including import deduplication.
+// The exclusive file also protects against separate Next.js workers.
+async function mutateLocal<T>(change: (store: LocalStoreFile) => T): Promise<T> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmpFile = `${DATA_FILE}.tmp`;
-  await fs.writeFile(tmpFile, JSON.stringify(data, null, 2), 'utf-8');
-  await fs.rename(tmpFile, DATA_FILE);
+  const lockPath = DATA_FILE + '.lock';
+  const deadline = Date.now() + 10000;
+  let lock: fs.FileHandle | undefined;
+  while (!lock) {
+    try {
+      lock = await fs.open(lockPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) throw new Error('账本忙，请稍后重试或检查 ledger.json.lock');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
+  try {
+    const { store, raw } = await readLocalStore();
+    const result = change(store);
+    const next = JSON.stringify(store, null, 2);
+    if (raw !== next) {
+      parseLocalStore(next);
+      if (raw !== undefined) await replaceFile(BACKUP_FILE, raw);
+      await replaceFile(DATA_FILE, next);
+    }
+    return result;
+  } finally {
+    await lock.close();
+    await fs.unlink(lockPath);
+  }
 }
 
 export async function pingStorage(): Promise<{ storageMode: 'supabase' | 'local'; dbOk: boolean }> {
@@ -158,19 +237,19 @@ export async function pingStorage(): Promise<{ storageMode: 'supabase' | 'local'
 }
 
 const SUPABASE_PAGE_SIZE = 1000;
-const SUPABASE_MAX_PAGES = 200; // up to 200,000 transactions
 
-async function fetchAllSupabaseTransactions(sb: SupabaseClient): Promise<Transaction[]> {
+interface DateRange { start: string; end: string }
+
+async function fetchTransactions(sb: SupabaseClient, range?: DateRange): Promise<Transaction[]> {
   const all: Transaction[] = [];
-  for (let page = 0; page < SUPABASE_MAX_PAGES; page++) {
-    const from = page * SUPABASE_PAGE_SIZE;
-    const to = from + SUPABASE_PAGE_SIZE - 1;
-    const { data, error } = await sb
+  for (;;) {
+    let query = sb
       .from('transactions')
       .select('id, type, amount_cents, category_id, occurred_on, note, created_at')
       .order('occurred_on', { ascending: false })
-      .order('id', { ascending: false })
-      .range(from, to);
+      .order('id', { ascending: false });
+    if (range) query = query.gte('occurred_on', range.start).lte('occurred_on', range.end);
+    const { data, error } = await query.range(all.length, all.length + SUPABASE_PAGE_SIZE - 1);
 
     if (error) throw new Error(`Supabase transactions error: ${error.message}`);
     const rows = data || [];
@@ -190,25 +269,27 @@ async function fetchAllSupabaseTransactions(sb: SupabaseClient): Promise<Transac
   return all;
 }
 
-export async function getSnapshot(): Promise<StorageSnapshot> {
+export async function getBudget(): Promise<BudgetSettings> {
+  const sb = getSupabaseClient();
+  if (!sb) return (await readLocalStore()).store.budget;
+  const { data, error } = await sb.from('budgets').select('monthly_cents, categories')
+    .eq('id', 'default').maybeSingle();
+  if (error) throw new Error(`Supabase budgets error: ${error.message}`);
+  return data ? unpackBudgetRow(data.monthly_cents, data.categories) : { ...DEFAULT_BUDGET };
+}
+
+export async function getSnapshot(range?: DateRange): Promise<StorageSnapshot> {
   const sb = getSupabaseClient();
   if (sb) {
-    const [transactions, budgetRes] = await Promise.all([
-      fetchAllSupabaseTransactions(sb),
-      sb.from('budgets').select('monthly_cents, categories').eq('id', 'default').maybeSingle(),
-    ]);
-
-    if (budgetRes.error) throw new Error(`Supabase budgets error: ${budgetRes.error.message}`);
-
-    const budget = budgetRes.data
-      ? unpackBudgetRow(budgetRes.data.monthly_cents, budgetRes.data.categories)
-      : { ...DEFAULT_BUDGET };
-
+    const [transactions, budget] = await Promise.all([fetchTransactions(sb, range), getBudget()]);
     return { transactions, budget, storageMode: 'supabase' };
   }
 
-  const local = await readLocalStore();
-  const sorted = [...local.transactions].sort((a, b) =>
+  const { store: local } = await readLocalStore();
+  const rows = range
+    ? local.transactions.filter(t => t.date >= range.start && t.date <= range.end)
+    : local.transactions;
+  const sorted = rows.sort((a, b) =>
     a.date === b.date ? b.id - a.id : b.date.localeCompare(a.date),
   );
   return { transactions: sorted, budget: local.budget, storageMode: 'local' };
@@ -249,19 +330,19 @@ export async function createTransaction(input: CreateTxInput): Promise<Transacti
     };
   }
 
-  const local = await readLocalStore();
-  const created: Transaction = {
-    id: local.nextId++,
-    type: input.type,
-    amountCents: input.amountCents,
-    categoryId: input.categoryId,
-    date: input.date,
-    note: input.note,
-    createdAt: new Date().toISOString(),
-  };
-  local.transactions.unshift(created);
-  await writeLocalStore(local);
-  return created;
+  return mutateLocal(local => {
+    const created: Transaction = {
+      id: local.nextId++,
+      type: input.type,
+      amountCents: input.amountCents,
+      categoryId: input.categoryId,
+      date: input.date,
+      note: input.note,
+      createdAt: new Date().toISOString(),
+    };
+    local.transactions.unshift(created);
+    return created;
+  });
 }
 
 export async function updateTransaction(
@@ -297,12 +378,12 @@ export async function updateTransaction(
     };
   }
 
-  const local = await readLocalStore();
-  const idx = local.transactions.findIndex((t) => t.id === id);
-  if (idx < 0) return null;
-  local.transactions[idx] = { ...local.transactions[idx], ...patch };
-  await writeLocalStore(local);
-  return local.transactions[idx];
+  return mutateLocal(local => {
+    const idx = local.transactions.findIndex((t) => t.id === id);
+    if (idx < 0) return null;
+    local.transactions[idx] = { ...local.transactions[idx], ...patch };
+    return local.transactions[idx];
+  });
 }
 
 export async function deleteTransaction(id: number): Promise<boolean> {
@@ -313,12 +394,11 @@ export async function deleteTransaction(id: number): Promise<boolean> {
     return true;
   }
 
-  const local = await readLocalStore();
-  const before = local.transactions.length;
-  local.transactions = local.transactions.filter((t) => t.id !== id);
-  if (local.transactions.length === before) return false;
-  await writeLocalStore(local);
-  return true;
+  return mutateLocal(local => {
+    const before = local.transactions.length;
+    local.transactions = local.transactions.filter((t) => t.id !== id);
+    return local.transactions.length !== before;
+  });
 }
 
 export async function deleteTransactionsBatch(ids: number[]): Promise<number> {
@@ -336,13 +416,12 @@ export async function deleteTransactionsBatch(ids: number[]): Promise<number> {
     return uniqueIds.length;
   }
 
-  const local = await readLocalStore();
-  const idSet = new Set(uniqueIds);
-  const before = local.transactions.length;
-  local.transactions = local.transactions.filter((t) => !idSet.has(t.id));
-  const deleted = before - local.transactions.length;
-  if (deleted > 0) await writeLocalStore(local);
-  return deleted;
+  return mutateLocal(local => {
+    const idSet = new Set(uniqueIds);
+    const before = local.transactions.length;
+    local.transactions = local.transactions.filter((t) => !idSet.has(t.id));
+    return before - local.transactions.length;
+  });
 }
 
 function makeDedupKey(t: {
@@ -355,20 +434,15 @@ function makeDedupKey(t: {
   return `${t.date}|${t.type}|${t.amountCents}|${t.categoryId}|${t.note.trim()}`;
 }
 
-export async function importTransactions(
-  items: CreateTxInput[],
-  skipDuplicates = true,
-): Promise<{ imported: Transaction[]; skippedDuplicates: number }> {
-  if (items.length === 0) return { imported: [], skippedDuplicates: 0 };
-
-  const snapshot = await getSnapshot();
-  const existingKeys = new Set(snapshot.transactions.map((t) => makeDedupKey(t)));
+function planImport(items: CreateTxInput[], existing: Transaction[], skipDuplicates: boolean) {
+  if (!skipDuplicates) return { toInsert: items, skippedDuplicates: 0 };
+  const existingKeys = new Set(existing.map(makeDedupKey));
   const toInsert: CreateTxInput[] = [];
   let skippedDuplicates = 0;
 
   for (const item of items) {
     const key = makeDedupKey(item);
-    if (skipDuplicates && existingKeys.has(key)) {
+    if (existingKeys.has(key)) {
       skippedDuplicates++;
       continue;
     }
@@ -376,59 +450,70 @@ export async function importTransactions(
     toInsert.push(item);
   }
 
-  if (toInsert.length === 0) {
-    return { imported: [], skippedDuplicates };
-  }
+  return { toInsert, skippedDuplicates };
+}
+
+export async function importTransactions(
+  items: CreateTxInput[],
+  skipDuplicates = true,
+): Promise<{ imported: Transaction[]; skippedDuplicates: number }> {
+  if (items.length === 0) return { imported: [], skippedDuplicates: 0 };
 
   const sb = getSupabaseClient();
-  if (sb) {
-    const CHUNK_SIZE = 500;
-    const imported: Transaction[] = [];
-    for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
-      const chunk = toInsert.slice(i, i + CHUNK_SIZE).map((item) => ({
+  if (!sb) {
+    return mutateLocal(local => {
+      const { toInsert, skippedDuplicates } = planImport(items, local.transactions, skipDuplicates);
+      const nowIso = new Date().toISOString();
+      const imported: Transaction[] = toInsert.map((item) => ({
+        id: local.nextId++,
         type: item.type,
-        amount_cents: item.amountCents,
-        category_id: item.categoryId,
-        occurred_on: item.date,
+        amountCents: item.amountCents,
+        categoryId: item.categoryId,
+        date: item.date,
         note: item.note,
+        createdAt: nowIso,
       }));
-
-      const { data, error } = await sb
-        .from('transactions')
-        .insert(chunk)
-        .select('id, type, amount_cents, category_id, occurred_on, note, created_at');
-
-      if (error) throw new Error(`Supabase batch insert error: ${error.message}`);
-
-      for (const row of data || []) {
-        imported.push({
-          id: Number(row.id),
-          type: row.type as TxType,
-          amountCents: Number(row.amount_cents),
-          categoryId: String(row.category_id),
-          date: String(row.occurred_on).slice(0, 10),
-          note: String(row.note || ''),
-          createdAt: row.created_at ? String(row.created_at) : undefined,
-        });
-      }
-    }
-
-    return { imported, skippedDuplicates };
+      local.transactions = [...imported, ...local.transactions];
+      return { imported, skippedDuplicates };
+    });
   }
 
-  const local = await readLocalStore();
-  const nowIso = new Date().toISOString();
-  const imported: Transaction[] = toInsert.map((item) => ({
-    id: local.nextId++,
-    type: item.type,
-    amountCents: item.amountCents,
-    categoryId: item.categoryId,
-    date: item.date,
-    note: item.note,
-    createdAt: nowIso,
-  }));
-  local.transactions = [...imported, ...local.transactions];
-  await writeLocalStore(local);
+  const dates = items.map(item => item.date).sort();
+  const existing = skipDuplicates
+    ? await fetchTransactions(sb, { start: dates[0], end: dates[dates.length - 1] })
+    : [];
+  const { toInsert, skippedDuplicates } = planImport(items, existing, skipDuplicates);
+  const CHUNK_SIZE = 500;
+  const imported: Transaction[] = [];
+  for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
+    const chunk = toInsert.slice(i, i + CHUNK_SIZE).map((item) => ({
+      type: item.type,
+      amount_cents: item.amountCents,
+      category_id: item.categoryId,
+      occurred_on: item.date,
+      note: item.note,
+    }));
+
+    const { data, error } = await sb
+      .from('transactions')
+      .insert(chunk)
+      .select('id, type, amount_cents, category_id, occurred_on, note, created_at');
+
+    if (error) throw new Error(`Supabase batch insert error: ${error.message}`);
+
+    for (const row of data || []) {
+      imported.push({
+        id: Number(row.id),
+        type: row.type as TxType,
+        amountCents: Number(row.amount_cents),
+        categoryId: String(row.category_id),
+        date: String(row.occurred_on).slice(0, 10),
+        note: String(row.note || ''),
+        createdAt: row.created_at ? String(row.created_at) : undefined,
+      });
+    }
+  }
+
   return { imported, skippedDuplicates };
 }
 
@@ -455,8 +540,8 @@ export async function saveBudget(budget: BudgetSettings): Promise<BudgetSettings
     return clean;
   }
 
-  const local = await readLocalStore();
-  local.budget = clean;
-  await writeLocalStore(local);
-  return clean;
+  return mutateLocal(local => {
+    local.budget = clean;
+    return clean;
+  });
 }

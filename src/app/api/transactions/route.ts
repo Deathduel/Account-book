@@ -5,13 +5,22 @@ import type { TxType } from '@/lib/types';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-export async function GET() {
+export async function GET(req: Request) {
   if (!(await isAuthenticated())) {
     return NextResponse.json({ error: '未登录' }, { status: 401 });
   }
   try {
-    const snapshot = await getSnapshot();
-    return NextResponse.json(snapshot);
+    const month = new URL(req.url).searchParams.get('month');
+    if (month !== null && !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(month)) {
+      return NextResponse.json({ error: '月份格式应为 YYYY-MM' }, { status: 400 });
+    }
+    if (!month) return NextResponse.json(await getSnapshot());
+    const [year, monthNumber] = month.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+    return NextResponse.json(await getSnapshot({
+      start: month + '-01',
+      end: month + '-' + lastDay,
+    }));
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : '读取数据失败' },

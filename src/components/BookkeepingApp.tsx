@@ -31,6 +31,7 @@ const CACHE_KEY = 'jianzhang_cache_v1';
 const PAGE_CACHE_NAME = 'jianzhang-pages-v1';
 
 interface CachedSnapshot {
+  loadedMonth: string | null;
   transactions: Transaction[];
   budget: BudgetSettings;
   savedAt: number;
@@ -44,6 +45,7 @@ function readLocalCache(): CachedSnapshot | null {
     const parsed = JSON.parse(raw) as Partial<CachedSnapshot>;
     if (!Array.isArray(parsed.transactions) || !parsed.budget) return null;
     return {
+      loadedMonth: parsed.loadedMonth ?? null,
       transactions: parsed.transactions,
       budget: {
         monthlyCents: Number(parsed.budget.monthlyCents ?? 200000),
@@ -60,12 +62,13 @@ function readLocalCache(): CachedSnapshot | null {
   }
 }
 
-function writeLocalCache(transactions: Transaction[], budget: BudgetSettings): void {
+function writeLocalCache(transactions: Transaction[], budget: BudgetSettings, loadedMonth: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     const payload: CachedSnapshot = {
       transactions,
       budget,
+      loadedMonth,
       savedAt: Date.now(),
     };
     window.localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
@@ -154,7 +157,12 @@ export default function BookkeepingApp({
   const [viewportMode, setViewportMode] = useState<'unknown' | 'mobile' | 'desktop'>('unknown');
   const tempIdSeq = useRef(-1);
 
-  const syncing = pendingCount > 0 || bgRefreshing;
+  const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [request, setRequest] = useState<{ month: string | null } | null>(null);
+  const loadHistory = useCallback(() => setRequest({ month: null }), []);
+
+  const syncing = pendingCount > 0 || bgRefreshing || request !== null;
   const initialLoading = !hasLoadedData && bgRefreshing;
 
   const showToast = useCallback((msg: string) => {
@@ -180,49 +188,62 @@ export default function BookkeepingApp({
     return () => mq.removeEventListener('change', syncViewport);
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    setBgRefreshing(true);
-    try {
-      const res = await fetch('/api/transactions', { cache: 'no-store' });
-      if (res.status === 401) {
-        clearClientCaches();
-        window.location.reload();
-        return;
-      }
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        transactions: Transaction[];
-        budget: BudgetSettings;
-      };
-      setTransactions(data.transactions);
-      setBudget(data.budget);
-      setHasLoadedData(true);
-      writeLocalCache(data.transactions, data.budget);
-    } catch {
-      // Offline or transient network error: keep showing local cache silently
-    } finally {
-      setBgRefreshing(false);
-    }
-  }, []);
-
-  // Hydrate immediately from localStorage cache (<10ms), then refresh from cloud in background
   useEffect(() => {
+    if (hasServerSeed) return;
     const cached = readLocalCache();
-    if (cached && !hasServerSeed) {
+    if (cached && (!cached.loadedMonth || cached.loadedMonth === getTodayStr().slice(0, 7))) {
       setTransactions(cached.transactions);
       setBudget(cached.budget);
+      setLoadedMonth(cached.loadedMonth);
       setHasLoadedData(true);
     }
-    if (!hasServerSeed) {
-      void refreshAll();
-    }
-  }, [hasServerSeed, refreshAll]);
+    setRequest({ month: storageMode === 'supabase' ? getTodayStr().slice(0, 7) : null });
+  }, [hasServerSeed, storageMode]);
 
-  // Keep local cache in sync after any local optimistic mutation or server sync
+  // Cancel stale reads during optimistic mutations and refetch after the last write.
   useEffect(() => {
-    if (!hasLoadedData) return;
-    writeLocalCache(transactions, budget);
-  }, [hasLoadedData, transactions, budget]);
+    if (!request || pendingCount > 0) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { month } = request;
+    setBgRefreshing(true);
+    setLoadError('');
+    async function refresh() {
+      try {
+        const res = await fetch('/api/transactions' + (month ? '?month=' + month : ''), {
+          cache: 'no-store', signal,
+        });
+        if (signal.aborted) return;
+        if (res.status === 401) {
+          clearClientCaches();
+          window.location.reload();
+          return;
+        }
+        if (!res.ok) throw new Error();
+        const data = (await res.json()) as { transactions: Transaction[]; budget: BudgetSettings };
+        if (signal.aborted) return;
+        setTransactions(data.transactions);
+        setBudget(data.budget);
+        setLoadedMonth(month);
+        setHasLoadedData(true);
+        // Only offer sample data after confirming the entire ledger is empty.
+        setRequest(month && !data.transactions.length ? { month: null } : null);
+      } catch {
+        if (signal.aborted) return;
+        setLoadError('账本读取失败，请检查网络或账本文件');
+        setRequest(null);
+      } finally {
+        if (!signal.aborted) setBgRefreshing(false);
+      }
+    }
+    void refresh();
+    return () => controller.abort();
+  }, [request, pendingCount]);
+
+  useEffect(() => {
+    if (!hasLoadedData || syncing || loadError) return;
+    writeLocalCache(transactions, budget, loadedMonth);
+  }, [hasLoadedData, transactions, budget, loadedMonth, syncing, loadError]);
 
   // Optimistic Create: updates UI immediately (0ms feel), syncs in background
   const handleCreateTx = useCallback(
@@ -452,32 +473,25 @@ export default function BookkeepingApp({
       const prevBudget = budget;
       setBudget(next);
       setHasLoadedData(true);
-      showToast('已保存');
       setPendingCount((c) => c + 1);
-
-      void (async () => {
-        try {
-          const res = await fetch('/api/budgets', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(next),
-          });
-          if (!res.ok) {
-            setBudget(prevBudget);
-            showToast('保存失败，已恢复');
-            return;
-          }
-          const data = (await res.json()) as { budget: BudgetSettings };
-          setBudget(data.budget);
-        } catch {
-          setBudget(prevBudget);
-          showToast('网络异常，保存失败');
-        } finally {
-          setPendingCount((c) => Math.max(0, c - 1));
-        }
-      })();
-
-      return true;
+      try {
+        const res = await fetch('/api/budgets', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(next),
+        });
+        if (!res.ok) throw new Error();
+        const data = (await res.json()) as { budget: BudgetSettings };
+        setBudget(data.budget);
+        showToast('已保存');
+        return true;
+      } catch {
+        setBudget(prevBudget);
+        showToast('预算保存失败，已恢复');
+        return false;
+      } finally {
+        setPendingCount((c) => Math.max(0, c - 1));
+      }
     },
     [budget, showToast],
   );
@@ -516,14 +530,22 @@ export default function BookkeepingApp({
     onImportTx: handleImportTx,
     onSaveBudget: handleSaveBudget,
     onSeedSamples: handleSeedSamples,
-    onRefresh: refreshAll,
+    loadedMonth,
+    onLoadHistory: loadHistory,
     onLogout: handleLogout,
     showToast,
   };
 
   return (
     <>
-      {viewportMode === 'unknown' && (
+      {loadError && (
+        <div role="alert" className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] rounded-xl bg-white shadow-lg p-3 text-sm">
+          {loadError}
+          {hasLoadedData && <button className="ml-2 underline" onClick={() => window.location.reload()}>返回首页</button>}
+          <button className="ml-2 underline" onClick={loadHistory}>重试</button>
+        </div>
+      )}
+      {(!hasLoadedData || viewportMode === 'unknown') && (
         <>
           <div className="md:hidden">
             <MobileBootShell />
@@ -534,8 +556,8 @@ export default function BookkeepingApp({
         </>
       )}
 
-      {viewportMode === 'mobile' && <MobileView {...sharedProps} />}
-      {viewportMode === 'desktop' && <DesktopView {...sharedProps} />}
+      {hasLoadedData && viewportMode === 'mobile' && <MobileView {...sharedProps} />}
+      {hasLoadedData && viewportMode === 'desktop' && <DesktopView {...sharedProps} />}
 
       {toast && (
         <div className="fixed bottom-32 md:bottom-8 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#333333] text-white text-xs font-medium shadow-lg pointer-events-none">

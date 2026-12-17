@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { isAuthenticated } from '@/lib/auth';
-import { getSnapshot, saveBudget } from '@/lib/storage';
+import { getBudget, saveBudget } from '@/lib/storage';
 import type { BudgetSettings, RecurringTemplate } from '@/lib/types';
 
 export async function GET() {
@@ -8,7 +8,7 @@ export async function GET() {
     return NextResponse.json({ error: '未登录' }, { status: 401 });
   }
   try {
-    const { budget } = await getSnapshot();
+    const budget = await getBudget();
     return NextResponse.json({ budget });
   } catch (err) {
     return NextResponse.json(

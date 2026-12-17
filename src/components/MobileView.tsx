@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { EXPENSE_CATEGORIES, getCategoriesByType, getCategory } from '@/lib/categories';
 import {
   buildRealChartData,
@@ -31,8 +31,12 @@ import {
   readCsvFileText,
   type CsvParseResult,
 } from '@/lib/csvImport';
-import type { BudgetSettings, RecurringTemplate, Transaction, TxType } from '@/lib/types';
+import type { Transaction, TxType } from '@/lib/types';
 import type { TxDraft } from './BookkeepingApp';
+import MobileRecurring from './MobileRecurring';
+import { useRecurring } from './useRecurring';
+import type { LedgerViewProps } from './LedgerViewProps';
+import HistoryLoader from './HistoryLoader';
 import SharkLineChart from './SharkLineChart';
 import MobilePickerSheet, { type PickerKind, type PickerRequest } from './MobilePickerSheet';
 
@@ -47,27 +51,6 @@ type MobileScreen =
   | 'singleRank'
   | 'calendar'
   | 'export';
-
-interface Props {
-  transactions: Transaction[];
-  budget: BudgetSettings;
-  storageMode: 'supabase' | 'local';
-  pinEnabled: boolean;
-  syncing: boolean;
-  initialLoading?: boolean;
-  onCreateTx: (draft: TxDraft) => Promise<Transaction | null>;
-  onUpdateTx: (id: number, patch: Partial<TxDraft>) => Promise<Transaction | null>;
-  onDeleteTx: (id: number) => Promise<boolean>;
-  onBatchDeleteTx: (ids: number[]) => Promise<boolean>;
-  onImportTx: (
-    items: TxDraft[],
-    skipDuplicates?: boolean,
-  ) => Promise<{ importedCount: number; skippedDuplicates: number } | null>;
-  onSaveBudget: (next: BudgetSettings) => Promise<boolean>;
-  onSeedSamples: () => Promise<void>;
-  onLogout: () => Promise<void>;
-  showToast: (msg: string) => void;
-}
 
 function SplitMoney({ cents, className = '' }: { cents: number; className?: string }) {
   const { sign, intPart, decPart } = splitMoneyParts(cents);
@@ -96,7 +79,9 @@ export default function MobileView({
   onSeedSamples,
   onLogout,
   showToast,
-}: Props) {
+  loadedMonth,
+  onLoadHistory,
+}: LedgerViewProps) {
   const todayStr = useMemo(() => getTodayStr(), []);
   const todayYear = Number(todayStr.slice(0, 4));
   const todayMonth = Number(todayStr.slice(5, 7));
@@ -155,13 +140,9 @@ export default function MobileView({
   const [catBudgetId, setCatBudgetId] = useState(EXPENSE_CATEGORIES[0].id);
   const [catBudgetInput, setCatBudgetInput] = useState('500');
 
-  // Recurring template form
-  const [recAddOpen, setRecAddOpen] = useState(false);
-  const [recType, setRecType] = useState<TxType>('expense');
-  const [recCatId, setRecCatId] = useState('c_zhufang');
-  const [recAmount, setRecAmount] = useState('');
-  const [recDay, setRecDay] = useState('5');
-  const [recNote, setRecNote] = useState('');
+  const recurring = useRecurring({
+    budget, onImportTx, onSaveBudget, syncing, showToast, year: feedYear, month: feedMonth,
+  });
 
   // Add / Edit entry state
   const [editingTxId, setEditingTxId] = useState<number | null>(null);
@@ -372,6 +353,16 @@ export default function MobileView({
     downloadCsv(list, `简账_${suffix}.csv`);
     showToast(`已导出 ${list.length} 条账单`);
   };
+
+  // Show the editor immediately while older note suggestions load.
+  useEffect(() => {
+    if (screen === 'add' && loadedMonth) onLoadHistory();
+  }, [screen, loadedMonth, onLoadHistory]);
+
+  if (loadedMonth && (loadedMonth !== getMonthPrefix(feedYear, feedMonth) ||
+      !['feed', 'add', 'singleRank', 'budget', 'recurring'].includes(screen))) {
+    return <HistoryLoader onLoad={onLoadHistory} />;
+  }
 
   // Bottom 5-tab bar: 明细 | 图表 | + 记账 | 账单 | 导出
   const renderBottomNav = () => {
@@ -746,7 +737,7 @@ export default function MobileView({
                 >
                   + 记一笔
                 </button>
-                {transactions.length === 0 && (
+                {!loadedMonth && transactions.length === 0 && (
                   <button
                     type="button"
                     disabled={syncing}
@@ -2106,207 +2097,8 @@ export default function MobileView({
     );
   }
 
-  // ============================================
-  // 7. RECURRING MONTHLY TEMPLATES SUBPAGE (One-click generate)
-  // ============================================
   if (screen === 'recurring') {
-    const templates = budget.recurringTemplates || [];
-    const maxD = daysInMonth(feedYear, feedMonth);
-
-    const handleAddTemplate = async (e: React.FormEvent) => {
-      e.preventDefault();
-      const n = parseFloat(recAmount);
-      if (Number.isNaN(n) || n <= 0) {
-        showToast('请输入大于 0 的金额');
-        return;
-      }
-      const nextItem: RecurringTemplate = {
-        id: `tpl_${Date.now()}`,
-        type: recType,
-        categoryId: recCatId,
-        amountCents: Math.round(n * 100),
-        note: recNote.trim(),
-        dayOfMonth: Math.min(28, Math.max(1, Number(recDay) || 1)),
-      };
-      await onSaveBudget({
-        ...budget,
-        recurringTemplates: [...templates, nextItem],
-      });
-      setRecAmount('');
-      setRecNote('');
-      setRecAddOpen(false);
-    };
-
-    const handleApplyTemplates = async () => {
-      if (templates.length === 0) return;
-      const drafts: TxDraft[] = templates.map((tpl) => {
-        const d = Math.min(tpl.dayOfMonth, maxD);
-        return {
-          type: tpl.type,
-          categoryId: tpl.categoryId,
-          amountCents: tpl.amountCents,
-          date: `${feedYear}-${pad2(feedMonth)}-${pad2(d)}`,
-          note: tpl.note || getCategory(tpl.categoryId).name,
-        };
-      });
-      await onImportTx(drafts, true);
-    };
-
-    return (
-      <div className="min-h-screen bg-[#F7F8FA] pb-20 text-[#222222] flex flex-col">
-        <header className="shark-yellow px-4 py-3 flex items-center justify-between sticky top-0 z-20">
-          <button
-            type="button"
-            onClick={() => goScreen('feed')}
-            className="text-base font-semibold text-[#222222] w-10 text-left"
-          >
-            ←
-          </button>
-          <div className="text-sm font-bold">固定月账单</div>
-          <button
-            type="button"
-            onClick={() => setRecAddOpen((v) => !v)}
-            className="text-xs font-semibold text-[#222222] w-10 text-right"
-          >
-            {recAddOpen ? '收起' : '+ 新增'}
-          </button>
-        </header>
-
-        <div className="p-3.5 space-y-3">
-          {recAddOpen && (
-            <form
-              onSubmit={handleAddTemplate}
-              className="bg-white rounded-2xl p-4 space-y-2.5 border border-[#FFDA44]"
-            >
-              <div className="text-xs font-bold">新增固定月账单模板</div>
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={recType}
-                  onChange={(e) => {
-                    const t = e.target.value as TxType;
-                    setRecType(t);
-                    setRecCatId(getCategoriesByType(t)[0].id);
-                  }}
-                  className="border border-[#E5E5E5] rounded-lg px-2.5 py-2 text-xs"
-                >
-                  <option value="expense">支出</option>
-                  <option value="income">收入</option>
-                </select>
-                <select
-                  value={recCatId}
-                  onChange={(e) => setRecCatId(e.target.value)}
-                  className="border border-[#E5E5E5] rounded-lg px-2.5 py-2 text-xs"
-                >
-                  {getCategoriesByType(recType).map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.icon} {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="number"
-                  step="0.01"
-                  required
-                  value={recAmount}
-                  onChange={(e) => setRecAmount(e.target.value)}
-                  placeholder="金额（元）"
-                  className="border border-[#E5E5E5] rounded-lg px-2.5 py-2 text-xs tabular-nums"
-                />
-                <input
-                  type="number"
-                  min="1"
-                  max="28"
-                  value={recDay}
-                  onChange={(e) => setRecDay(e.target.value)}
-                  placeholder="每月几号 (1-28)"
-                  className="border border-[#E5E5E5] rounded-lg px-2.5 py-2 text-xs tabular-nums"
-                />
-              </div>
-              <input
-                type="text"
-                value={recNote}
-                onChange={(e) => setRecNote(e.target.value)}
-                placeholder="备注（如：房租、话费月租、黄金定投）"
-                className="w-full border border-[#E5E5E5] rounded-lg px-2.5 py-2 text-xs"
-              />
-              <button
-                type="submit"
-                className="w-full py-2.5 rounded-xl shark-yellow text-xs font-bold text-[#222222]"
-              >
-                保存模板
-              </button>
-            </form>
-          )}
-
-          <div className="bg-white rounded-2xl overflow-hidden border border-[#F0F0F0]">
-            <div className="px-4 py-2.5 border-b border-[#F2F2F2] flex items-center justify-between text-xs">
-              <span className="font-semibold text-[#333333]">已设模板（{templates.length} 项）</span>
-              <span className="text-[#888888]">自动去重，不会重复入账</span>
-            </div>
-            {templates.length > 0 ? (
-              <div className="divide-y divide-[#F5F5F5]">
-                {templates.map((tpl) => {
-                  const cat = getCategory(tpl.categoryId);
-                  return (
-                    <div key={tpl.id} className="px-4 py-3 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span className="w-8 h-8 rounded-full bg-[#F5F5F5] flex items-center justify-center text-base shrink-0">
-                          {cat.icon}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold truncate">
-                            {tpl.note || cat.name}
-                          </div>
-                          <div className="text-[11px] text-[#999999]">
-                            每月 {tpl.dayOfMonth} 日 · {cat.name}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="text-sm font-semibold tabular-nums">
-                          {tpl.type === 'income' ? '+' : '-'}
-                          {fmtNum(tpl.amountCents)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onSaveBudget({
-                              ...budget,
-                              recurringTemplates: templates.filter((t) => t.id !== tpl.id),
-                            })
-                          }
-                          className="text-xs text-[#E53935]"
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="py-10 text-center text-xs text-[#AAAAAA] space-y-2">
-                <div>还没有固定账单模板</div>
-                <div>适合添加房租、话费、水电、黄金/基金定投</div>
-              </div>
-            )}
-          </div>
-
-          {templates.length > 0 && (
-            <button
-              type="button"
-              disabled={syncing}
-              onClick={handleApplyTemplates}
-              className="w-full py-3 rounded-xl shark-yellow text-sm font-bold text-[#222222] shadow-sm disabled:opacity-50"
-            >
-              一键生成 {feedYear}年{feedMonth}月 全部固定账单
-            </button>
-          )}
-        </div>
-      </div>
-    );
+    return <MobileRecurring form={recurring} onBack={() => goScreen('feed')} />;
   }
 
   // ============================================
